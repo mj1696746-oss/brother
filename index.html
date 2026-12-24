@@ -957,53 +957,115 @@ function createPolaroids() {
   loadFolderPhotos();
 }
 
-// 自动加载仓库 photos/ 文件夹中的照片或视频（找不到时静默保留默认兄弟插画）
-function loadFolderPhotos() {
+// 自动加载仓库 photos/ 文件夹中的照片或视频：
+// 1) 在 GitHub Pages 上自动扫描文件夹内所有图片/视频（无需改名为 1.jpg，支持中文名与任意大小写后缀）
+// 2) 本地或其他环境自动按多后缀兜底加载 photos/1.jpg ~ 12.jpg
+async function loadFolderPhotos() {
   let loadedFromFolder = 0;
-  FOLDER_PHOTOS.forEach((item, idx) => {
-    if (!item || !item.src || idx >= PHOTO_COUNT) return;
-    const caption = item.title || BROTHER_MEMORIES[idx % BROTHER_MEMORIES.length].title;
-    const tryLoad = (url, allowPngFallback) => {
-      if (/\.(mp4|webm|mov)$/i.test(url)) {
-        const v = document.createElement('video');
-        v.muted = true;
-        v.playsInline = true;
-        v.crossOrigin = 'anonymous';
-        v.preload = 'metadata';
-        v.src = url;
-        v.onloadeddata = () => { try { v.currentTime = 0.1; } catch {} };
-        v.onseeked = () => {
-          if (v.videoWidth > 0) {
-            const built = buildPolaroidTexture(idx, v, caption, true);
-            photoMeshes[idx].material.map.dispose();
-            photoMeshes[idx].material.map = built.tex;
-            photoMeshes[idx].material.needsUpdate = true;
-            Object.assign(photoMeta[idx], { caption: built.caption, canvas: built.canvas, isVideo: true, videoUrl: url });
-            loadedFromFolder++;
-            document.getElementById('mediaStatus').textContent = `已自动加载 ${loadedFromFolder} 张仓库合照`;
-          }
-        };
-        return;
-      }
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        const built = buildPolaroidTexture(idx, img, caption, false);
+
+  const applyImageToSlot = (idx, url, caption) => new Promise(resolve => {
+    const img = new Image();
+    if (/^https?:\/\//i.test(url)) img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const built = buildPolaroidTexture(idx, img, caption, false);
+      photoMeshes[idx].material.map.dispose();
+      photoMeshes[idx].material.map = built.tex;
+      photoMeshes[idx].material.needsUpdate = true;
+      Object.assign(photoMeta[idx], { caption: built.caption, canvas: built.canvas, isVideo: false, videoUrl: null });
+      loadedFromFolder++;
+      document.getElementById('mediaStatus').textContent = `已自动加载 ${loadedFromFolder} 张仓库合照`;
+      resolve(true);
+    };
+    img.onerror = () => resolve(false);
+    img.src = url;
+  });
+
+  const applyVideoToSlot = (idx, url, caption) => new Promise(resolve => {
+    const v = document.createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = 'metadata';
+    v.src = url;
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), 3500);
+    v.onloadeddata = () => { try { v.currentTime = 0.1; } catch {} };
+    v.onseeked = () => {
+      if (v.videoWidth > 0) {
+        const built = buildPolaroidTexture(idx, v, caption, true);
         photoMeshes[idx].material.map.dispose();
         photoMeshes[idx].material.map = built.tex;
         photoMeshes[idx].material.needsUpdate = true;
-        Object.assign(photoMeta[idx], { caption: built.caption, canvas: built.canvas, isVideo: false, videoUrl: null });
+        Object.assign(photoMeta[idx], { caption: built.caption, canvas: built.canvas, isVideo: true, videoUrl: url });
         loadedFromFolder++;
         document.getElementById('mediaStatus').textContent = `已自动加载 ${loadedFromFolder} 张仓库合照`;
-      };
-      img.onerror = () => {
-        if (allowPngFallback && /\.jpg$/i.test(url)) {
-          tryLoad(url.replace(/\.jpg$/i, '.png'), false);
-        }
-      };
-      img.src = url;
+        finish(true);
+      } else {
+        finish(false);
+      }
     };
-    tryLoad(item.src, true);
+    v.onerror = () => finish(false);
+  });
+
+  // 优先：如果运行在 *.github.io，自动通过 GitHub API 读取 photos 文件夹中的全部照片/视频
+  if (/\.github\.io$/i.test(location.hostname)) {
+    try {
+      const owner = location.hostname.replace(/\.github\.io$/i, '');
+      const segs = location.pathname.split('/').filter(Boolean);
+      const repo = segs[0] || `${owner}.github.io`;
+      const mediaRe = /\.(jpe?g|png|webp|gif|avif|mp4|webm|mov)$/i;
+      let files = [];
+      let folderUsed = 'photos';
+
+      for (const dir of ['photos', 'Photos', 'photo', 'images']) {
+        const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${dir}`);
+        if (res.ok) {
+          const list = await res.json();
+          if (Array.isArray(list)) {
+            files = list.filter(f => f.type === 'file' && mediaRe.test(f.name));
+            if (files.length) {
+              folderUsed = dir;
+              break;
+            }
+          }
+        }
+      }
+
+      if (files.length) {
+        files.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+        const picked = files.slice(0, PHOTO_COUNT);
+        await Promise.all(picked.map((file, idx) => {
+          const relUrl = `./${folderUsed}/${encodeURIComponent(file.name)}`;
+          const fallbackTitle = BROTHER_MEMORIES[idx % BROTHER_MEMORIES.length].title;
+          const cleanName = file.name.replace(/\.[^.]+$/, '');
+          const caption = /^\d+$/.test(cleanName) ? fallbackTitle : cleanName.slice(0, 18);
+          return /\.(mp4|webm|mov)$/i.test(file.name)
+            ? applyVideoToSlot(idx, relUrl, caption)
+            : applyImageToSlot(idx, relUrl, caption);
+        }));
+        if (loadedFromFolder > 0) return;
+      }
+    } catch {}
+  }
+
+  // 兜底：按顺序尝试常见后缀（兼容大小写 .jpg / .JPG / .jpeg / .png / .PNG / .webp）
+  const exts = ['.jpg', '.jpeg', '.png', '.JPG', '.JPEG', '.PNG', '.webp'];
+  FOLDER_PHOTOS.forEach(async (item, idx) => {
+    if (!item || !item.src || idx >= PHOTO_COUNT) return;
+    const caption = item.title || BROTHER_MEMORIES[idx % BROTHER_MEMORIES.length].title;
+    if (/\.(mp4|webm|mov)$/i.test(item.src)) {
+      await applyVideoToSlot(idx, item.src, caption);
+      return;
+    }
+    const base = item.src.replace(/\.[^.]+$/, '');
+    for (const ext of exts) {
+      if (await applyImageToSlot(idx, base + ext, caption)) break;
+    }
   });
 }
 
